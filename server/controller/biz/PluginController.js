@@ -17,6 +17,8 @@ export default class PluginController extends ApiController {
 
     // 安装plugin
     this.put('/install', this.installPlugin)
+    // 批量安装plugin
+    this.put('/install-batch', this.installPluginBatch)
     // 卸载plugin
     this.put('/uninstall', this.uninstallPlugin)
 
@@ -50,30 +52,68 @@ export default class PluginController extends ApiController {
     return Result.ok(text)
   }
 
-  async installPlugin(req) {
-    let {link, autoRestart = true, autoNpmInstall = true} = req.body
+  /**
+   * 校验安装链接，返回 { link } 或 { error }
+   * 单个安装和批量安装共用同一套安全校验，避免批量接口绕过白名单。
+   */
+  checkInstallLink(link) {
     if (!link || typeof link !== 'string') {
-      return Result.error('link不能为空')
+      return {error: 'link不能为空'}
     }
     link = link.trim()
     if (/[;&|`$(){}#!<>]/.test(link)) {
-      return Result.error('链接包含非法字符')
+      return {error: '链接包含非法字符'}
     }
     const whitelist = cfg.get('base.gitInstallWhitelist') || ['github.com', 'gitee.com', 'gitlab.com', 'gitcode.com']
     let parsed
     try {
       parsed = new URL(link)
     } catch {
-      return Result.error('无效的仓库地址')
+      return {error: '无效的仓库地址'}
     }
     if (!['http:', 'https:'].includes(parsed.protocol)) {
-      return Result.error('仅支持 http/https 协议')
+      return {error: '仅支持 http/https 协议'}
     }
     const hostname = parsed.hostname.toLowerCase()
     if (!whitelist.some(domain => hostname === domain || hostname.endsWith('.' + domain))) {
-      return Result.error(`不允许从 ${hostname} 安装插件，请在锅巴设置中添加白名单`)
+      return {error: `不允许从 ${hostname} 安装插件，请在锅巴设置中添加白名单`}
     }
-    let text = await this.pluginService.installPlugin(link, autoRestart, autoNpmInstall)
+    return {link}
+  }
+
+  async installPlugin(req) {
+    let {link, autoRestart = true, autoNpmInstall = true} = req.body
+    const checked = this.checkInstallLink(link)
+    if (checked.error) {
+      return Result.error(checked.error)
+    }
+    let text = await this.pluginService.installPlugin(checked.link, autoRestart, autoNpmInstall)
+    return Result.ok(text)
+  }
+
+  /**
+   * 批量安装插件
+   * @param req.body.links 插件 Git 地址数组
+   * @param req.body.autoRestart 全部安装完成后是否自动重启（默认 true）
+   * @param req.body.autoNpmInstall 是否自动安装依赖（默认 true）
+   */
+  async installPluginBatch(req) {
+    let {links, autoRestart = true, autoNpmInstall = true} = req.body
+    if (!Array.isArray(links) || links.length === 0) {
+      return Result.error('links不能为空')
+    }
+    // 先校验整批链接，任何一个不合法都不执行安装，避免装入一半才发现问题
+    const checkedLinks = []
+    for (const link of links) {
+      const checked = this.checkInstallLink(link)
+      if (checked.error) {
+        return Result.error(checked.error)
+      }
+      if (!checkedLinks.includes(checked.link)) {
+        checkedLinks.push(checked.link)
+      }
+    }
+    let text = await this.pluginService.installPluginBatch(checkedLinks, autoRestart, autoNpmInstall)
     return Result.ok(text)
   }
 
