@@ -214,6 +214,20 @@ export default class IPluginService extends Service {
    * @return {Promise<{message: string, status: string}>}
    */
   async installPlugin(link, autoRestart, autoNpmInstall) {
+    const result = await this.installPluginCore(link, autoNpmInstall)
+    if (result.status === "success" && autoRestart) {
+      BotActions.doRestart()
+    }
+    return result
+  }
+
+  /**
+   * 安装单个插件的核心逻辑（不触发重启），供单个安装和批量安装复用
+   * @param link 插件链接
+   * @param autoNpmInstall 是否自动安装依赖
+   * @return {Promise<{message: string, status: string}>}
+   */
+  async installPluginCore(link, autoNpmInstall) {
     const name = link
       .split("/")
       .pop()
@@ -272,11 +286,37 @@ export default class IPluginService extends Service {
       }
     }
 
-    if (autoRestart) {
+    return { status: "success", message: `插件 ${name} 安装成功` }
+  }
+
+  /**
+   * 批量安装插件：逐个安装，全部结束后只重启一次
+   * @param {string[]} links 插件链接数组
+   * @param {boolean} autoRestart 是否自动重启
+   * @param {boolean} autoNpmInstall 是否自动安装依赖
+   * @return {Promise<{message: string, status: string}>}
+   */
+  async installPluginBatch(links, autoRestart = true, autoNpmInstall = true) {
+    if (!Array.isArray(links) || !links.length) {
+      throw new GuobaError("插件链接不能为空！")
+    }
+    let texts = []
+    let successCount = 0
+    for (const link of links) {
+      const result = await this.installPluginCore(link, autoNpmInstall)
+      if (result.status === "success") {
+        successCount++
+      }
+      texts.push(result.message)
+    }
+    // 只要有一个安装成功，就在整批结束后统一重启一次，避免逐个重启打断批量安装
+    if (successCount > 0 && autoRestart) {
       BotActions.doRestart()
     }
-
-    return { status: "success", message: `插件 ${name} 安装成功` }
+    return {
+      status: successCount > 0 ? "success" : "error",
+      message: texts.join("\n"),
+    }
   }
 
   async uninstallPlugin(name, autoRestart = true) {
