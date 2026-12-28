@@ -11,6 +11,10 @@ import { parsePluginsIndexByLocal, parseReadmeLink } from "../../helper/pluginsI
 import { getPluginIconPath, parseShowInMenu } from "../../utils/pluginUtils.js"
 import { resolvePathWithinRoot, validatePathSegment } from "../../utils/safePath.js"
 
+function getInstallName(link) {
+  return link.split("/").pop().replace(/\.git$/, "")
+}
+
 export default class IPluginService extends Service {
   constructor(app) {
     super(app)
@@ -206,21 +210,70 @@ export default class IPluginService extends Service {
     return ""
   }
 
-  /**
-   * 安装插件
-   * @param link 插件链接
-   * @param autoRestart 是否自动重启
-   * @param autoNpmInstall 是否自动安装依赖
-   * @return {Promise<{message: string, status: string}>}
-   */
   async installPlugin(link, autoRestart, autoNpmInstall) {
-    const name = link
-      .split("/")
-      .pop()
-      .replace(/\.git$/, "")
-    const pluginPath = this.getPluginPath(name)
-    await this.initBotMethods()
+    const [result] = await this.installPluginBatch([link], autoRestart, autoNpmInstall)
+    return result
+  }
 
+  /** 校验整批目标，逐个克隆仓库，最后在云崽工作区统一安装依赖。 */
+  async installPluginBatch(links, autoRestart = true, autoNpmInstall = true) {
+    if (this.installing) {
+      throw new GuobaError("正在安装插件，请等待完成后再试")
+    }
+    const plugins = links.map(link => {
+      const name = getInstallName(link)
+      return { link, name, pluginPath: this.getPluginPath(name) }
+    })
+
+    this.installing = true
+    try {
+      await this.initBotMethods()
+      const results = []
+      const pendingDependencies = []
+      for (const plugin of plugins) {
+        try {
+          const result = await this.clonePlugin(plugin)
+          if (
+            result.status === "success" &&
+            autoNpmInstall &&
+            (await Bot.fsStat(path.join(plugin.pluginPath, "package.json")))
+          ) {
+            pendingDependencies.push({ name: plugin.name, result })
+          }
+          results.push(result)
+        } catch (error) {
+          logger.error(error)
+          results.push({
+            status: "error",
+            message: `插件 ${plugin.name} 安装失败：${error.message || error}`,
+          })
+        }
+      }
+
+      if (pendingDependencies.length) {
+        try {
+          const { error } = await Bot.exec("pnpm install", { cwd: _paths.root })
+          if (error) throw error
+        } catch (error) {
+          logger.error(`[Guoba] 统一安装插件依赖失败：${error}`)
+          for (const { name, result } of pendingDependencies) {
+            result.status = "error"
+            result.message = `插件 ${name} 已下载，统一安装依赖失败：${error.message || error}`
+          }
+          return results
+        }
+      }
+
+      if (autoRestart && results.some(result => result.status === "success")) {
+        BotActions.doRestart()
+      }
+      return results
+    } finally {
+      this.installing = false
+    }
+  }
+
+  async clonePlugin({ link, name, pluginPath }) {
     if (await Bot.fsStat(pluginPath)) {
       return { status: "error", message: `插件 ${name} 已安装` }
     }
@@ -237,7 +290,7 @@ export default class IPluginService extends Service {
     const cloneUrl =
       isGithubRepo && githubReverseProxy && githubProxyUrl ? `${githubProxyUrl}${link}` : link
 
-    let result = await new Promise(resolve => {
+    const result = await new Promise(resolve => {
       const args = ["clone", "--depth", "1", "--single-branch", cloneUrl, pluginPath]
       logger.info(`[Guoba] 执行命令：${logger.blue("git " + args.join(" "))}`)
       const child = spawn("git", args, { windowsHide: true })
@@ -245,6 +298,7 @@ export default class IPluginService extends Service {
         stderr = ""
       child.stdout.on("data", data => (stdout += data))
       child.stderr.on("data", data => (stderr += data))
+      child.on("error", error => resolve({ error, stdout, stderr }))
       child.on("close", code => {
         const error = code !== 0 ? new Error(stderr || `git clone exited with code ${code}`) : null
         logger.mark(
@@ -262,18 +316,6 @@ export default class IPluginService extends Service {
     if (result.error) {
       logger.error(`[Guoba] 插件安装失败：${result.error}`)
       return { status: "error", message: `插件 ${name} 安装失败\n${result.error}` }
-    }
-
-    if (autoNpmInstall && (await Bot.fsStat(`${pluginPath}/package.json`))) {
-      result = await Bot.exec("pnpm install", { cwd: pluginPath })
-      if (result.error) {
-        logger.error(`[Guoba] 插件安装失败：${result.error}`)
-        return { status: "error", message: `插件安装失败：${result.error}` }
-      }
-    }
-
-    if (autoRestart) {
-      BotActions.doRestart()
     }
 
     return { status: "success", message: `插件 ${name} 安装成功` }
