@@ -1,5 +1,14 @@
 import {_paths} from '#guoba.platform'
 
+// 折叠组只影响布局，自动显示菜单时按组内原有配置项计数。
+function countConfigItems(schemas) {
+  if (!Array.isArray(schemas)) return 0
+  return schemas.reduce((count, schema) => {
+    const size = schema?.component === 'GCollapse' ? countConfigItems(schema.componentProps?.schemas) : 1
+    return count + size
+  }, 0)
+}
+
 /**
  * 判断插件是否显示在菜单中
  * @param supportObject
@@ -14,7 +23,7 @@ export function parseShowInMenu(supportObject) {
     return true
   }
   if (showInMenu === 'auto') {
-    return supportObject.configInfo?.schemas?.length >= 3
+    return countConfigItems(supportObject.configInfo?.schemas) >= 3
       && typeof supportObject.configInfo?.getConfigData === 'function'
   }
   return false
